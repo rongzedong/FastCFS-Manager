@@ -40,11 +40,18 @@ FastCFS 官方提供的集群引导工具可用于生成配置和部署集群，
 
 ## 2. 使用官方工具引导集群
 
-以下流程适用于生产集群的初次部署或多节点扩容；具体参数应以所使用的 FastCFS 发行包及上游文档为准。
+以下流程适用于生产集群的初次部署或多节点扩容；具体参数应以所使用的 FastCFS 发行包及[官方运维工具说明](https://github.com/rongzedong/FastCFS/blob/master/docs/fcfs-ops-tool-zh_CN.md)为准。官方的[单节点快速体验说明](https://github.com/rongzedong/FastCFS/blob/master/docs/Easy-install-detail-zh_CN.md)仅适用于 CentOS 8 示例，不应用于生产集群部署。运维文档列出的脚本下载地址使用 HTTP；下载的脚本会在节点上执行安装和管理操作，使用前应通过可信渠道核验来源和内容。
 
 ### 2.1 创建集群配置
 
-每个集群应使用独立工作目录。可用 `fcfs_conf.settings` 预设节点和分组：
+每个集群应使用独立工作目录；`fcfs_conf.settings`、生成的 `conf/`、`fcfs.settings` 都应位于同一目录，因为 `fcfs.sh` 会从当前工作目录读取后两者。先创建并进入工作目录：
+
+```sh
+mkdir -p fastcfs-ops
+cd fastcfs-ops
+```
+
+可用 `fcfs_conf.settings` 预设节点和分组：
 
 ```ini
 fastcfs_version=V5.5.6
@@ -63,18 +70,11 @@ data_group_count=256
 fcfs_conf.sh create
 ```
 
-生成结果应放入 `fcfs.sh` 使用的独立 `conf/` 目录，并逐项复核 IP、存储分组、端口和认证参数。不要假设配置对每个节点完全相同；节点差异应交给 Manager 的 `node_files` 覆盖。
+`fcfs_conf.sh` 会在当前工作目录直接生成 `conf/` 及其模块配置子目录。逐项复核生成的 IP、存储分组、端口和认证参数。不要假设配置对每个节点完全相同；节点差异应交给 Manager 的 `node_files` 覆盖。
 
 ### 2.2 配置 SSH 和安装集群
 
-为集群创建独立工作目录并准备配置：
-
-```sh
-mkdir -p fastcfs-ops/conf
-cd fastcfs-ops
-```
-
-`fcfs.settings` 至少包含要安装的版本和 FUSE 客户端节点：
+继续在上一步的 `fastcfs-ops` 工作目录中准备 `fcfs.settings`。该文件至少包含要安装的版本和 FUSE 客户端节点：
 
 ```ini
 fastcfs_version=V5.5.6
@@ -84,17 +84,31 @@ fuseclient_ips=10.0.1.14
 为工作站生成专用密钥，并将公钥部署到每个节点的 SSH 操作账号：
 
 ```sh
-ssh-keygen -t rsa -C cfs -f cfs-ssh-key
-ssh-copy-id -i cfs-ssh-key.pub ops@10.0.1.11
+mkdir -p ~/.ssh && chmod 700 ~/.ssh
+ssh-keygen -t rsa -C cfs -f ~/.ssh/cfs-ssh-key
+ssh-copy-id -i ~/.ssh/cfs-ssh-key.pub ops@10.0.1.11
 ```
 
-私钥、`~/.ssh/config` 和对应账号应与运行 `fcfs.sh` 的工作站保持一致。节点上的 SSH 操作账号必须能够以 root 或免密 sudo 执行远程安装和服务管理命令。
+将以下配置加入工作站运行 `fcfs.sh` 的账号的 `~/.ssh/config`，并为每个节点配置一段；这里 `Host` 应与集群配置中使用的节点 IP 或主机名一致：
+
+```sshconfig
+Host 10.0.1.11
+    HostName 10.0.1.11
+    User ops
+    Port 22
+    PubkeyAuthentication yes
+    IdentityFile ~/.ssh/cfs-ssh-key
+```
+
+节点上的 SSH 操作账号必须能够以 root 或免密 sudo 执行远程安装和服务管理命令。Manager 运行账号也需要自己的 SSH 私钥及 `known_hosts`；若 Manager 与工作站不是同一个账号或主机，应分别配置，不能依赖工作站的 SSH 设置。
 
 配置和主机连通性复核完成后，可执行：
 
 ```sh
 fcfs.sh setup
 ```
+
+注意：当前上游 `fcfs.sh` 源码中的 SSH 命令使用 `StrictHostKeyChecking=no`，不会严格验证节点主机密钥；这与本项目 Manager 使用的 `StrictHostKeyChecking=yes` 不同。生产环境使用前应检查所获取的脚本，并在可信网络中操作。
 
 也可按模块或节点限制操作：
 
@@ -105,7 +119,7 @@ fcfs.sh status
 fcfs.sh tail fdir 10.0.1.11 -n 100
 ```
 
-首次安装前应确认发行包支持节点的操作系统及版本。官方运维文档列出的支持范围包括主流 CentOS/RHEL/Rocky/Anolis/Alma/Fedora/Oracle/Amazon/Alibaba/欧拉等发行版，以及 Debian 10+、Ubuntu 18.04+；生产环境仍应以实际节点执行验证为准。
+首次安装前应确认发行包支持节点的操作系统及版本。官方运维文档列出的支持范围包括 CentOS 7/8+、Red Hat 8+、Rocky Linux 8+、Anolis 7+、AlmaLinux 7+、Fedora 20+、Oracle Linux 8+、Amazon Linux、Alibaba Cloud Linux、BigCloud 21+、openEuler 20+、Kylin V10+、UOS 20+、Debian 10+ 和 Ubuntu 18.04+；生产环境仍应以实际节点执行验证为准。
 
 `fcfs.sh` 不对集群配置做推断，只负责分发工作目录中的配置。因此，集群初始化应先由配置生成或人工复核完成，再交给分发和启动流程。
 
@@ -121,6 +135,7 @@ fcfs.sh install
 
 ```sh
 fcfs.sh remove
+# 将 fcfs.settings 中的 fastcfs_version 改为目标旧版本
 fcfs.sh install
 ```
 
@@ -191,6 +206,8 @@ export FCFS_MANAGER_DATA=/var/lib/fastcfs-manager/state.json
 | `fuseclient` | `fastcfs` | `/etc/fastcfs/fcfs` | `fuse.conf` |
 
 以上是 Manager 内置的固定映射。首次接入时必须先核对节点上的实际目录、服务 unit 和发行包约定；如果安装结果与这些映射不一致，应先调整发行包、节点或项目中的映射及白名单，不应绕过校验直接同步。
+
+当前上游 `fcfs_conf.sh` 的模板文件清单中，`fdir` 默认生成 `client.conf`、`cluster.conf`、`server.conf` 和 `dbstore.conf`，不包括 `storage.conf`。Manager 的白名单允许同步 `fdir/storage.conf`，但这不代表配置生成器会默认创建该文件；是否需要它应按实际 FastCFS 版本确认。
 
 ## 5. 配置、同步和服务操作
 

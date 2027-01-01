@@ -149,7 +149,100 @@ fcfs.sh remove
 
 ## 3. 启动 Manager
 
-从仓库根目录构建并运行：
+### 3.1 获取源码并安装
+
+当前仓库没有提供预编译 Release 安装包；GitHub 的 ZIP 下载是源码，需要在管理机上使用 Go 1.22+ 编译。以下示例把源码放在 `/opt/fastcfs-manager`，把可执行文件安装到 `/usr/local/bin`，并将运行数据单独保存在 `/var/lib/fastcfs-manager`。`main` 分支 ZIP 会随分支更新；生产部署建议改用经过审核的 tag 或 commit 对应的 archive URL。
+
+```sh
+cd /tmp
+curl -fL https://github.com/rongzedong/FastCFS-Manager/archive/refs/heads/main.zip -o FastCFS-Manager-main.zip
+unzip -q FastCFS-Manager-main.zip
+sudo install -d /opt/fastcfs-manager
+sudo cp -a FastCFS-Manager-main/. /opt/fastcfs-manager/
+cd /opt/fastcfs-manager
+sudo go build -o /usr/local/bin/fastcfs-manager ./cmd/fastcfs-manager
+```
+
+也可以用 Git 获取源码，再在仓库根目录执行相同的 `go build`：
+
+```sh
+git clone https://github.com/rongzedong/FastCFS-Manager.git /opt/fastcfs-manager
+cd /opt/fastcfs-manager
+go build -o fastcfs-manager ./cmd/fastcfs-manager
+```
+
+若使用后一种方式，运行时可直接执行 `/opt/fastcfs-manager/fastcfs-manager`，或将二进制复制到 `/usr/local/bin`。编译后可检查程序是否可执行：
+
+```sh
+/usr/local/bin/fastcfs-manager --help
+```
+
+当前程序没有命令行参数，启动后会监听配置的地址；如不支持 `--help`，可用 `go version` 和 `test -x /usr/local/bin/fastcfs-manager` 分别确认 Go 版本及二进制文件。
+
+### 3.2 使用 systemd 启动
+
+生产部署建议以专用低权限系统账号运行服务。以下示例适用于使用 systemd 的 Linux 管理机；如果已有进程管理工具，也可由其管理同一个二进制。确保运行账号能读取自己的 SSH 私钥和已核验的 `known_hosts`，并具有访问状态文件目录的权限：
+
+```sh
+sudo useradd --system --create-home --home-dir /var/lib/fastcfs-manager --shell /usr/sbin/nologin fastcfs-manager
+sudo install -d -o fastcfs-manager -g fastcfs-manager -m 700 /var/lib/fastcfs-manager/.ssh
+sudo install -d -o root -g fastcfs-manager -m 750 /etc/fastcfs-manager
+```
+
+将专用 SSH 私钥和通过可信渠道核验的节点主机密钥放入 `/var/lib/fastcfs-manager/.ssh/`，并确保它们归 `fastcfs-manager` 所有，私钥权限为 `600`、目录权限为 `700`。不要直接使用未经核验的 `ssh-keyscan` 输出作为可信主机密钥。
+
+创建 `/etc/fastcfs-manager/manager.env`，设置强随机 Token（例如用 `openssl rand -hex 32` 生成 64 个十六进制字符）：
+
+```ini
+FCFS_MANAGER_LISTEN=127.0.0.1:8080
+FCFS_MANAGER_TOKEN=替换为随机生成的长令牌
+FCFS_MANAGER_DATA=/var/lib/fastcfs-manager/state.json
+```
+
+保护这个包含访问令牌的文件：
+
+```sh
+sudo chown root:fastcfs-manager /etc/fastcfs-manager/manager.env
+sudo chmod 640 /etc/fastcfs-manager/manager.env
+```
+
+创建 `/etc/systemd/system/fastcfs-manager.service`：
+
+```ini
+[Unit]
+Description=FastCFS Manager
+After=network.target
+
+[Service]
+Type=simple
+User=fastcfs-manager
+Group=fastcfs-manager
+WorkingDirectory=/var/lib/fastcfs-manager
+EnvironmentFile=/etc/fastcfs-manager/manager.env
+ExecStart=/usr/local/bin/fastcfs-manager
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+加载并启动服务，查看运行状态和日志：
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now fastcfs-manager
+sudo systemctl status fastcfs-manager
+sudo journalctl -u fastcfs-manager -f
+```
+
+默认只监听 `127.0.0.1:8080`。生产环境应通过 TLS 反向代理对外提供 HTTPS，并限制可访问的网络或用户；不要把未加 TLS 保护的服务端口直接暴露到公网。若需让服务直接监听非回环地址，必须配置至少 32 字节的 `FCFS_MANAGER_TOKEN`，并通过防火墙限制来源。反向代理的上游地址应为 `http://127.0.0.1:8080`。
+
+### 3.3 前台试运行
+
+开发或临时试运行时，也可从仓库根目录构建并运行：
 
 ```sh
 go build -o fastcfs-manager ./cmd/fastcfs-manager
@@ -167,6 +260,10 @@ export FCFS_MANAGER_DATA=/var/lib/fastcfs-manager/state.json
 将反向代理配置为转发到 `127.0.0.1:8080`，并限制可访问的网络或用户。若确实要让 Manager 直接监听非回环地址，例如 `0.0.0.0:8080`，必须配置 `FCFS_MANAGER_TOKEN`；生产环境仍应通过 TLS 代理访问，并用防火墙限制来源。`/api/health` 不需要 Token，其余 API 需要 `Authorization: Bearer <token>`。
 
 打开反向代理的 HTTPS 地址即可访问内嵌 Web 控制台。页面的 API Token 输入框使用与 `FCFS_MANAGER_TOKEN` 相同的值。当前版本是单实例 JSON 文件存储，配置数据可能含敏感参数；限制状态文件访问、定期备份，并避免多个 Manager 实例同时写同一数据文件。仓库没有附带 systemd 服务文件或自动安装脚本，部署时可由现有进程管理工具负责拉起和监控进程。
+
+### 3.4 登录控制台
+
+在运行 Manager 的管理机上可访问 `http://127.0.0.1:8080`；远程部署则访问 TLS 反向代理配置的 HTTPS 地址。页面内嵌 Web 控制台，不需要另外安装前端或创建用户名/密码账号。若配置了 `FCFS_MANAGER_TOKEN`，在页面的 **API Token** 输入框填写与服务环境变量完全相同的令牌并点击“保存”，控制台会将其保存在当前浏览器的本地存储中，并用它调用 API。忘记或需要轮换令牌时，修改服务端 `FCFS_MANAGER_TOKEN` 并重启服务，再在浏览器中更新令牌。当前版本使用 Bearer Token 认证，不提供多用户账号或细粒度角色权限；不要把控制台开放给不可信用户。
 
 ## 4. 登记集群和节点
 

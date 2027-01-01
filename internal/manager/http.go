@@ -44,7 +44,7 @@ func NewHTTPServer(store *Store, runner RemoteRunner, token string) http.Handler
 
 func (s *HTTPServer) auth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/api/health" || s.token == "" {
+		if !strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api/health" || s.token == "" {
 			next.ServeHTTP(w, r)
 			return
 		}

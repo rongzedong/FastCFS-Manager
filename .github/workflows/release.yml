@@ -1,0 +1,40 @@
+name: Build and Release Linux AMD64
+
+on:
+  # 方式1：在 GitHub 网页上点击手动触发
+  workflow_dispatch:
+  # 方式2：推送 v 开头的标签（如 v1.0.0）时自动触发
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+
+      - name: Build linux-amd64 binary
+        run: |
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o fastcfs-manager-linux-amd64 ./cmd/fastcfs-manager
+
+      - name: Upload Artifact (供手动触发时直接下载)
+        uses: actions/upload-artifact@v4
+        with:
+          name: fastcfs-manager-linux-amd64
+          path: fastcfs-manager-linux-amd64
+
+      - name: Create Release (推送 Tag 时自动发布到 Releases 页面)
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: fastcfs-manager-linux-amd64

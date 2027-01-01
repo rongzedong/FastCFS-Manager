@@ -171,13 +171,14 @@ cd /opt/fastcfs-manager
 go build -o fastcfs-manager ./cmd/fastcfs-manager
 ```
 
-若使用后一种方式，运行时可直接执行 `/opt/fastcfs-manager/fastcfs-manager`，或将二进制复制到 `/usr/local/bin`。编译后可检查程序是否可执行：
+若使用后一种方式，运行时可直接执行 `/opt/fastcfs-manager/fastcfs-manager`，或将二进制复制到 `/usr/local/bin`。可用以下命令确认 Go 版本及二进制文件：
 
 ```sh
-/usr/local/bin/fastcfs-manager --help
+go version
+test -x /usr/local/bin/fastcfs-manager
 ```
 
-当前程序没有命令行参数，启动后会监听配置的地址；如不支持 `--help`，可用 `go version` 和 `test -x /usr/local/bin/fastcfs-manager` 分别确认 Go 版本及二进制文件。
+当前程序没有命令行参数；运行该二进制会直接启动服务。
 
 ### 3.2 使用 systemd 启动
 

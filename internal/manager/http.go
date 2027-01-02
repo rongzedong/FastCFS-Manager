@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type HTTPServer struct {
@@ -34,6 +36,7 @@ func NewHTTPServer(store *Store, runner RemoteRunner, token string) http.Handler
 	mux.HandleFunc("GET /api/clusters/{id}/config", server.getConfig)
 	mux.HandleFunc("GET /api/clusters/{id}/config/versions", server.listConfigVersions)
 	mux.HandleFunc("PUT /api/clusters/{id}/config", server.putConfig)
+	mux.HandleFunc("POST /api/clusters/{id}/config/import-node1", server.importNode1Config)
 	mux.HandleFunc("POST /api/clusters/{id}/config/versions/{version}/restore", server.restoreConfigVersion)
 	mux.HandleFunc("POST /api/clusters/{id}/operations", server.createOperation)
 	mux.HandleFunc("GET /api/clusters/{id}/operations", server.listOperations)
@@ -201,6 +204,168 @@ func (s *HTTPServer) putConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, revision.ConfigRevisions[len(revision.ConfigRevisions)-1])
+}
+
+func (s *HTTPServer) importNode1Config(w http.ResponseWriter, r *http.Request) {
+	cluster, err := s.store.GetCluster(r.PathValue("id"))
+	if err != nil {
+		handleStoreError(w, err)
+		return
+	}
+	node1Found := false
+	nodeConfigs := make(map[string]map[Module]map[string]string, len(cluster.Nodes))
+	for _, node := range cluster.Nodes {
+		if node.ID == "node1" {
+			node1Found = true
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+		output, err := s.runner.Run(ctx, node, configReadCommand(node), nil)
+		cancel()
+		if err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("could not read configuration from node %s: %v", node.ID, err))
+			return
+		}
+		files, err := parseConfigReadOutput(node, output)
+		if err != nil {
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("could not parse configuration from node %s: %v", node.ID, err))
+			return
+		}
+		nodeConfigs[node.ID] = files
+	}
+	if !node1Found {
+		writeError(w, http.StatusConflict, "cluster must contain a node with ID node1")
+		return
+	}
+	if len(nodeConfigs["node1"]) == 0 {
+		writeError(w, http.StatusConflict, "node1 has no readable FastCFS configuration files")
+		return
+	}
+	bundle := mergeNodeConfigs(cluster, nodeConfigs)
+	if err := ValidateConfigBundle(cluster, bundle); err != nil {
+		writeError(w, http.StatusConflict, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, bundle)
+}
+
+func configReadCommand(node Node) string {
+	paths := make([]string, 0)
+	for _, module := range node.Modules {
+		info := modules[module]
+		names := make([]string, 0, len(info.files))
+		for name := range info.files {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			paths = append(paths, "/etc/fastcfs/"+info.configDir+"/"+name)
+		}
+	}
+	return "sudo -n sh -c 'for path in " + strings.Join(paths, " ") +
+		"; do if [ -f \"$path\" ]; then printf \"%s\\\\t\" \"$path\"; base64 < \"$path\" | tr -d \"\\\\n\"; printf \"\\\\n\"; fi; done'"
+}
+
+func parseConfigReadOutput(node Node, output string) (map[Module]map[string]string, error) {
+	pathModules := make(map[string]Module)
+	pathNames := make(map[string]string)
+	for _, module := range node.Modules {
+		info := modules[module]
+		for name := range info.files {
+			path := "/etc/fastcfs/" + info.configDir + "/" + name
+			pathModules[path] = module
+			pathNames[path] = name
+		}
+	}
+	files := make(map[Module]map[string]string)
+	output = strings.TrimSuffix(output, "\n")
+	if output == "" {
+		return files, nil
+	}
+	for _, line := range strings.Split(output, "\n") {
+		path, encoded, ok := strings.Cut(line, "\t")
+		module, knownPath := pathModules[path]
+		if !ok || !knownPath {
+			return nil, fmt.Errorf("unexpected configuration path in response")
+		}
+		if _, exists := files[module][pathNames[path]]; exists {
+			return nil, fmt.Errorf("duplicate configuration path in response")
+		}
+		content, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return nil, fmt.Errorf("invalid base64 for %s", pathNames[path])
+		}
+		if !utf8.Valid(content) {
+			return nil, fmt.Errorf("configuration file %s is not valid UTF-8", pathNames[path])
+		}
+		if files[module] == nil {
+			files[module] = make(map[string]string)
+		}
+		files[module][pathNames[path]] = string(content)
+	}
+	return files, nil
+}
+
+func mergeNodeConfigs(cluster Cluster, nodeConfigs map[string]map[Module]map[string]string) ConfigRequest {
+	bundle := ConfigRequest{
+		Files:     make(map[Module]map[string]string),
+		NodeFiles: make(map[string]map[Module]map[string]string),
+	}
+	for module := range modules {
+		hostedNodes := make([]string, 0)
+		names := make(map[string]struct{})
+		for _, node := range cluster.Nodes {
+			for _, hostedModule := range node.Modules {
+				if hostedModule != module {
+					continue
+				}
+				hostedNodes = append(hostedNodes, node.ID)
+				for name := range nodeConfigs[node.ID][module] {
+					names[name] = struct{}{}
+				}
+				break
+			}
+		}
+		for name := range names {
+			var common string
+			allMatch := true
+			hasCommon := false
+			values := make(map[string]string)
+			for _, nodeID := range hostedNodes {
+				content, exists := nodeConfigs[nodeID][module][name]
+				if !exists {
+					allMatch = false
+					continue
+				}
+				values[nodeID] = content
+				if !hasCommon {
+					common = content
+					hasCommon = true
+				} else if common != content {
+					allMatch = false
+				}
+			}
+			if allMatch && hasCommon {
+				if bundle.Files[module] == nil {
+					bundle.Files[module] = make(map[string]string)
+				}
+				bundle.Files[module][name] = common
+				continue
+			}
+			for nodeID, content := range values {
+				if bundle.NodeFiles[nodeID] == nil {
+					bundle.NodeFiles[nodeID] = make(map[Module]map[string]string)
+				}
+				if bundle.NodeFiles[nodeID][module] == nil {
+					bundle.NodeFiles[nodeID][module] = make(map[string]string)
+				}
+				bundle.NodeFiles[nodeID][module][name] = content
+			}
+		}
+	}
+	if len(bundle.NodeFiles) == 0 {
+		bundle.NodeFiles = nil
+	}
+	return bundle
 }
 
 func (s *HTTPServer) restoreConfigVersion(w http.ResponseWriter, r *http.Request) {

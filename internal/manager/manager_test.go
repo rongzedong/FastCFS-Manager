@@ -2,8 +2,10 @@ package manager
 
 import (
 	"context"
+	"encoding/base64"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -114,12 +116,27 @@ type fakeRunner struct {
 	commands []string
 	uploads  [][]byte
 	checksum string
+	configs  map[string]map[Module]map[string]string
 }
 
-func (r *fakeRunner) Run(_ context.Context, _ Node, command string, input []byte) (string, error) {
+func (r *fakeRunner) Run(_ context.Context, node Node, command string, input []byte) (string, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.commands = append(r.commands, command)
+	if strings.Contains(command, "base64 <") {
+		var output strings.Builder
+		for module, files := range r.configs[node.ID] {
+			info := modules[module]
+			for name, content := range files {
+				path := "/etc/fastcfs/" + info.configDir + "/" + name
+				output.WriteString(path)
+				output.WriteByte('\t')
+				output.WriteString(base64.StdEncoding.EncodeToString([]byte(content)))
+				output.WriteByte('\n')
+			}
+		}
+		return output.String(), nil
+	}
 	if len(input) > 0 {
 		r.uploads = append(r.uploads, append([]byte(nil), input...))
 		r.checksum = fmt.Sprintf("%x", sha256.Sum256(input))
@@ -132,6 +149,62 @@ func (r *fakeRunner) Run(_ context.Context, _ Node, command string, input []byte
 		return "active", nil
 	}
 	return "completed", nil
+}
+
+func TestHTTPImportNode1ConfigBuildsSharedAndNodeSpecificBundle(t *testing.T) {
+	store, err := OpenStore(t.TempDir() + "/state.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster := testCluster()
+	cluster.Nodes = append(cluster.Nodes, Node{
+		ID: "node2", Host: "10.0.0.2", User: "ops", Modules: []Module{ModuleFDIR, ModuleFuse},
+	})
+	if err := store.CreateCluster(cluster); err != nil {
+		t.Fatal(err)
+	}
+	runner := &fakeRunner{configs: map[string]map[Module]map[string]string{
+		"node1": {
+			ModuleFDIR: {"cluster.conf": "shared cluster", "server.conf": "node1 server"},
+			ModuleFuse: {"fuse.conf": "node1 mount"},
+		},
+		"node2": {
+			ModuleFDIR: {"cluster.conf": "shared cluster", "server.conf": "node2 server"},
+			ModuleFuse: {"fuse.conf": "node2 mount"},
+		},
+	}}
+	server := httptest.NewServer(NewHTTPServer(store, runner, "test-token"))
+	defer server.Close()
+
+	request, err := http.NewRequest(http.MethodPost, server.URL+"/api/clusters/test/config/import-node1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request.Header.Set("Authorization", "Bearer test-token")
+	response, err := http.DefaultClient.Do(request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("import status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	var bundle ConfigRequest
+	if err := json.NewDecoder(response.Body).Decode(&bundle); err != nil {
+		t.Fatal(err)
+	}
+	if bundle.Files[ModuleFDIR]["cluster.conf"] != "shared cluster" {
+		t.Fatalf("shared configuration = %#v", bundle.Files)
+	}
+	if bundle.NodeFiles["node1"][ModuleFDIR]["server.conf"] != "node1 server" ||
+		bundle.NodeFiles["node2"][ModuleFDIR]["server.conf"] != "node2 server" ||
+		bundle.NodeFiles["node1"][ModuleFuse]["fuse.conf"] != "node1 mount" ||
+		bundle.NodeFiles["node2"][ModuleFuse]["fuse.conf"] != "node2 mount" {
+		t.Fatalf("node-specific configuration = %#v", bundle.NodeFiles)
+	}
+	if _, err := store.CurrentConfig(cluster.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("import created a configuration revision: CurrentConfig() error = %v", err)
+	}
 }
 
 func TestHTTPConfigSyncIsAuthenticatedAndRecordsOperation(t *testing.T) {

@@ -2,6 +2,14 @@
 
 FastCFS 集群集中配置与运维管理平台。首版以单个 Go 服务提供内嵌 Web 控制台和 JSON REST API，集中登记集群、节点、期望配置版本，并通过 SSH 执行状态查询、配置同步和服务启停。
 
+
+## 运行效果
+
+<img width="1920" height="1080" alt="Screenshot 2027-01-02 16-41-01" src="https://github.com/user-attachments/assets/64b0094e-c4c8-4088-8784-b12266df1840" />
+<img width="1920" height="1080" alt="Screenshot 2027-01-02 20-13-33" src="https://github.com/user-attachments/assets/57b2e086-f3cb-4ea6-acd2-b342c8113157" />
+
+
+
 ## 部署与接入
 
 生产集群的引导、Manager 部署、SSH 与 sudo 准备、集群登记及配置同步步骤见 [DEPLOYMENT.md](DEPLOYMENT.md)。Manager 管理已部署或已完成引导的 FastCFS 集群，不负责下载安装包、生成集群配置或创建存储。
